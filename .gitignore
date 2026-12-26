@@ -1,0 +1,25 @@
+# 编译产物
+dist/
+bin/
+obj/
+*.exe
+*.dll
+*.pdb
+*.zip
+
+# 运行期产生的数据（不要提交到仓库）
+logs/
+cache/
+ref/
+downloads/
+warp-plus/
+warp-stage/
+proxy-backup.txt
+*.log
+*.log.old
+
+# 个人/本地配置
+.vs/
+.vscode/
+.idea/
+*.user
