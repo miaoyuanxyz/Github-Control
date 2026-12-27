@@ -477,6 +477,11 @@ namespace GitHubProxyTests
                 string connectResponse = ReadUntil(tunnel, "\r\n\r\n");
                 Check(connectResponse.Contains("200 Connection Established"), "CONNECT tunnel established");
                 Check(WaitUntil(delegate { return proxy.ActiveConnections == 1; }, 3000), "tunnel occupies the single connection slot");
+                // Regression: HalfCloseGraceMs is a grace period after one direction closes,
+                // not a maximum tunnel lifetime. Idle (no bytes) beyond 500 ms grace must survive
+                // until the 5000 ms idle timeout.
+                Thread.Sleep(900);
+                Check(proxy.ActiveConnections == 1, "CONNECT tunnel survives past half-close grace while still open");
                 byte[] ping = Encoding.ASCII.GetBytes("ping");
                 tunnelStream.Write(ping, 0, ping.Length);
                 byte[] echoed = new byte[4];

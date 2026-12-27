@@ -942,6 +942,10 @@ namespace GitHubProxy
                     upstreamBuffer = pool.Rent();
                     Task a = CopyDirectionAsync(clientStream, upstreamStream, upstream.Client, clientBuffer, idle);
                     Task b = CopyDirectionAsync(upstreamStream, clientStream, client.Client, upstreamBuffer, idle);
+                    // Start the half-close grace only after one side has actually finished.
+                    // Starting it at connect time would kill every long-lived tunnel/stream at
+                    // HalfCloseGraceMs (WebSocket control links, SSE model responses, big downloads).
+                    await Task.WhenAny(a, b);
                     Task all = Task.WhenAll(a, b);
                     Task grace = Task.Delay(options.HalfCloseGraceMs, serverToken);
                     Task finished = await Task.WhenAny(all, grace);
