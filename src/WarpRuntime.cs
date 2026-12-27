@@ -284,10 +284,10 @@ namespace GitHubProxy
         public const string DefaultTestUrl = "http://www.msftconnecttest.com/connecttest.txt";
         public static readonly string[] Endpoints = new string[]
         {
-            "162.159.192.1:2408",
+            "162.159.195.1:2408",
             "162.159.192.2:2408",
             "162.159.192.3:2408",
-            "162.159.195.1:2408",
+            "162.159.192.1:2408",
             "188.114.96.1:2408",
             "162.159.192.1:4500"
         };
@@ -297,11 +297,13 @@ namespace GitHubProxy
         readonly string runtimeDir;
         readonly string cacheDir;
         readonly string pidFile;
+        readonly string endpointFile;
         readonly ProxyOptions options;
         readonly int startupTimeoutMs;
         Process ownedProcess;
         ProcessIdentityRecord ownedRecord;
         int endpointIndex;
+        bool loadedSavedEndpoint;
 
         public WarpManager(string baseDir, string runtimeDir, string cacheDir, string warpExe, ProxyOptions options, int startupTimeoutMs)
         {
@@ -312,6 +314,7 @@ namespace GitHubProxy
             this.options = options;
             this.startupTimeoutMs = startupTimeoutMs;
             pidFile = Path.Combine(runtimeDir, "warp.pid");
+            endpointFile = Path.Combine(runtimeDir, "warp-endpoint.txt");
         }
 
         public bool IsOwnedAlive
@@ -364,6 +367,18 @@ namespace GitHubProxy
         {
             KillOwned();
             CleanupStaleOwned();
+            if (!loadedSavedEndpoint)
+            {
+                loadedSavedEndpoint = true;
+                try
+                {
+                    int saved;
+                    if (int.TryParse(File.ReadAllText(endpointFile).Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out saved)
+                        && saved >= 0 && saved < Endpoints.Length)
+                        endpointIndex = saved;
+                }
+                catch { }
+            }
             if (await NetUtil.IsTcpListeningAsync(options.SocksPort, 400, token))
             {
                 AppLog.Error("event=warp_start result=fail reason=socks_port_in_use port=" + options.SocksPort);
@@ -378,6 +393,12 @@ namespace GitHubProxy
                 if (await TryStartEndpointAsync(Endpoints[index], token))
                 {
                     endpointIndex = index;
+                    try
+                    {
+                        Directory.CreateDirectory(runtimeDir);
+                        File.WriteAllText(endpointFile, endpointIndex.ToString(CultureInfo.InvariantCulture));
+                    }
+                    catch { }
                     return true;
                 }
             }
