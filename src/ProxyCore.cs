@@ -7,6 +7,7 @@ using System.IO;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
@@ -268,6 +269,7 @@ namespace GitHubProxy
                 throw new TunnelException("invalid_host", "socks_request", "host name length is invalid for SOCKS5", null);
 
             TcpClient client = new TcpClient();
+            NetUtil.MakeNonInheritable(client.Client);
             Stopwatch total = Stopwatch.StartNew();
             string phase = "socks_tcp";
             using (CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource(token))
@@ -405,6 +407,7 @@ namespace GitHubProxy
             if (listener != null) throw new InvalidOperationException("proxy already started");
             lifetime = new CancellationTokenSource();
             listener = new TcpListener(IPAddress.Loopback, options.HttpPort);
+            NetUtil.MakeNonInheritable(listener.Server);
             listener.Start(512);
             port = ((IPEndPoint)listener.LocalEndpoint).Port;
             acceptTask = Task.Run(new Func<Task>(AcceptLoopAsync));
@@ -452,6 +455,7 @@ namespace GitHubProxy
                     continue;
                 }
                 if (client == null) continue;
+                NetUtil.MakeNonInheritable(client.Client);
 
                 long id = Interlocked.Increment(ref nextConnectionId);
                 activeClients[id] = client;
@@ -731,6 +735,7 @@ namespace GitHubProxy
                     attempts++;
                     int perAttempt = Math.Max(1, Math.Min(options.ConnectAttemptTimeoutMs, remaining));
                     TcpClient client = new TcpClient(address.AddressFamily);
+                    NetUtil.MakeNonInheritable(client.Client);
                     Stopwatch tcpWatch = Stopwatch.StartNew();
                     using (CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource(token))
                     {
@@ -1163,6 +1168,7 @@ namespace GitHubProxy
         public static async Task<bool> CheckAsync(int port, int timeoutMs, CancellationToken token)
         {
             TcpClient client = new TcpClient();
+            NetUtil.MakeNonInheritable(client.Client);
             using (CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource(token))
             {
                 cts.CancelAfter(timeoutMs);
@@ -1207,9 +1213,24 @@ namespace GitHubProxy
 
     public static class NetUtil
     {
+        const int HandleFlagInherit = 0x00000001;
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool SetHandleInformation(IntPtr hObject, int dwMask, int dwFlags);
+
+        // .NET Framework sockets are inheritable by default. warp-plus is started with
+        // redirected stdio (CreateProcess bInheritHandles=TRUE), so it would inherit the
+        // HTTP listener socket and keep port 18086 bound after the manager is killed.
+        public static void MakeNonInheritable(Socket socket)
+        {
+            if (socket == null) return;
+            try { SetHandleInformation(socket.Handle, HandleFlagInherit, 0); } catch { }
+        }
+
         public static async Task<bool> IsTcpListeningAsync(int port, int timeoutMs, CancellationToken token)
         {
             TcpClient client = new TcpClient();
+            MakeNonInheritable(client.Client);
             using (CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource(token))
             {
                 cts.CancelAfter(timeoutMs);

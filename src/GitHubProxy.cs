@@ -176,6 +176,16 @@ namespace GitHubProxy
                         AppLog.Info("event=proxy_listen port=" + proxy.Port + " max_connections=" + options.MaxConnections);
                         systemProxy.RepairLegacyResidue();
 
+                        // A previous manager may have been killed without stopping its
+                        // warp-plus child. Clean it up before starting a new tunnel so the
+                        // SOCKS port is free and no orphan holds the old cache.
+                        try
+                        {
+                            WarpManager stale = new WarpManager(AppPaths.BaseDir, AppPaths.RuntimeDir, AppPaths.CacheDir, AppPaths.WarpExe, options, WarpStartupTimeoutMs);
+                            stale.CleanupStaleOwned();
+                        }
+                        catch (Exception ex) { AppLog.Warn("event=warp_stale_cleanup_failed error=" + ex.Message); }
+
                         string installError;
                         if (!WarpInstaller.EnsureInstalled(AppPaths.WarpExe, AppPaths.PinFile, out installError))
                         {
