@@ -5,16 +5,19 @@
     Uses the C# compiler (csc.exe) that ships with .NET Framework 4.x on Windows 10/11,
     so no Visual Studio or .NET SDK is required. Output goes to dist\.
 .PARAMETER Package
-    Also downloads the official warp-plus release and packages everything
-    (GitHubProxy.exe, Watchdog.exe, warp-plus.exe, README.md) into
-    dist\GitHub-Control-win-x64.zip
+    Also downloads the pinned warp-plus release, verifies its SHA-256 hashes and packages
+    everything into dist\GitHub-Control-win-x64.zip plus dist\SHA256SUMS.txt.
+.PARAMETER WarpArchive
+    Optional path to a previously downloaded pinned warp-plus zip. It is still verified
+    against the SHA-256 in dependencies\warp-plus.txt; useful for offline/repeat builds.
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File scripts\build.ps1
     powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -Package
 #>
 [CmdletBinding()]
 param(
-    [switch]$Package
+    [switch]$Package,
+    [string]$WarpArchive
 )
 
 $ErrorActionPreference = 'Stop'
@@ -22,6 +25,23 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $srcDir = Join-Path $root 'src'
 $distDir = Join-Path $root 'dist'
+$pinPath = Join-Path $root 'dependencies\warp-plus.txt'
+
+function Get-Sha256Lower([string]$Path) {
+    return (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToLowerInvariant()
+}
+
+function Read-Pin([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { throw "Pin file not found: $Path" }
+    $map = @{}
+    foreach ($raw in Get-Content -LiteralPath $Path -Encoding UTF8) {
+        $line = $raw.Trim()
+        if ($line.Length -eq 0 -or $line.StartsWith('#')) { continue }
+        $i = $line.IndexOf('=')
+        if ($i -gt 0) { $map[$line.Substring(0, $i).Trim()] = $line.Substring($i + 1).Trim() }
+    }
+    return $map
+}
 
 # ---- 1. Locate csc.exe (.NET Framework 4.x) ----
 $cscCandidates = @(
@@ -34,9 +54,23 @@ if (-not $csc) {
 }
 Write-Host "Compiler: $csc"
 
+$pin = Read-Pin $pinPath
+foreach ($key in @('version', 'url', 'zip_sha256', 'exe_sha256')) {
+    if (-not $pin.ContainsKey($key) -or [string]::IsNullOrWhiteSpace($pin[$key])) { throw "Pin file is missing $key" }
+}
+
 # ---- 2. Prepare output directory ----
 if (Test-Path $distDir) { Remove-Item -Recurse -Force $distDir }
 New-Item -ItemType Directory -Path $distDir | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $distDir 'dependencies') | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $distDir 'licenses') | Out-Null
+Copy-Item -LiteralPath $pinPath -Destination (Join-Path $distDir 'dependencies\warp-plus.txt')
+Copy-Item -LiteralPath (Join-Path $root 'THIRD-PARTY-NOTICES.md') -Destination $distDir
+Copy-Item -LiteralPath (Join-Path $root 'licenses\warp-plus-LICENSE') -Destination (Join-Path $distDir 'licenses')
+
+$commonSources = @(
+    'AppLog.cs', 'AppPaths.cs', 'ProxyCore.cs', 'SystemProxy.cs', 'WarpRuntime.cs'
+) | ForEach-Object { Join-Path $srcDir $_ }
 
 # ---- 3. Build GitHubProxy.exe ----
 $proxyExe = Join-Path $distDir 'GitHubProxy.exe'
@@ -44,9 +78,8 @@ $proxyArgs = @(
     '/nologo', '/optimize+', '/target:exe',
     "/out:$proxyExe",
     '/reference:System.IO.Compression.dll',
-    '/reference:System.IO.Compression.FileSystem.dll',
-    (Join-Path $srcDir 'GitHubProxy.cs')
-)
+    '/reference:System.IO.Compression.FileSystem.dll'
+) + $commonSources + @((Join-Path $srcDir 'GitHubProxy.cs'))
 Write-Host 'Building GitHubProxy.exe ...'
 & $csc @proxyArgs
 if ($LASTEXITCODE -ne 0) { throw "Building GitHubProxy.exe failed (exit code $LASTEXITCODE)" }
@@ -56,37 +89,69 @@ $watchdogExe = Join-Path $distDir 'Watchdog.exe'
 $watchdogArgs = @(
     '/nologo', '/optimize+', '/target:winexe',
     "/out:$watchdogExe",
-    (Join-Path $srcDir 'Watchdog.cs')
-)
+    '/reference:System.IO.Compression.dll',
+    '/reference:System.IO.Compression.FileSystem.dll'
+) + $commonSources + @((Join-Path $srcDir 'Watchdog.cs'))
 Write-Host 'Building Watchdog.exe ...'
 & $csc @watchdogArgs
 if ($LASTEXITCODE -ne 0) { throw "Building Watchdog.exe failed (exit code $LASTEXITCODE)" }
 
 Write-Host "Build finished: $proxyExe, $watchdogExe"
 
-# ---- 5. Optional: download warp-plus and package ----
+# ---- 5. Optional: install pinned warp-plus and package ----
 if ($Package) {
-    $warpUrl = 'https://github.com/bepass-org/warp-plus/releases/latest/download/warp-plus_windows-amd64.zip'
-    $warpZip = Join-Path $distDir 'warp-plus_windows-amd64.zip'
-    Write-Host "Downloading warp-plus: $warpUrl"
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    Invoke-WebRequest -Uri $warpUrl -OutFile $warpZip -UseBasicParsing
+    $warpZipPath = Join-Path $distDir 'warp-plus_windows-amd64.zip'
+    if ($WarpArchive) {
+        if (-not (Test-Path -LiteralPath $WarpArchive)) { throw "WarpArchive not found: $WarpArchive" }
+        Copy-Item -LiteralPath $WarpArchive -Destination $warpZipPath -Force
+        Write-Host "Using local warp-plus archive: $WarpArchive"
+    } else {
+        Write-Host "Downloading pinned warp-plus v$($pin['version']): $($pin['url'])"
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        Invoke-WebRequest -Uri $pin['url'] -OutFile $warpZipPath -UseBasicParsing
+    }
+    $actualZipHash = Get-Sha256Lower $warpZipPath
+    if ($actualZipHash -ne $pin['zip_sha256']) {
+        Remove-Item -LiteralPath $warpZipPath -Force -ErrorAction SilentlyContinue
+        throw "warp-plus archive SHA-256 mismatch. Expected $($pin['zip_sha256']), got $actualZipHash"
+    }
+
     $warpStage = Join-Path $distDir 'warp-stage'
-    Expand-Archive -Path $warpZip -DestinationPath $warpStage -Force
-    $warpExe = Get-ChildItem -Path $warpStage -Recurse -Filter 'warp-plus*.exe' | Select-Object -First 1
-    if (-not $warpExe) { throw 'warp-plus.exe not found in the downloaded archive' }
-    Copy-Item $warpExe.FullName (Join-Path $distDir 'warp-plus.exe') -Force
-    Remove-Item -Recurse -Force $warpStage, $warpZip
+    Expand-Archive -LiteralPath $warpZipPath -DestinationPath $warpStage -Force
+    $warpExe = Get-ChildItem -LiteralPath $warpStage -Recurse -Filter 'warp-plus*.exe' | Select-Object -First 1
+    if (-not $warpExe) { throw 'warp-plus.exe not found in the verified archive' }
+    $actualExeHash = Get-Sha256Lower $warpExe.FullName
+    if ($actualExeHash -ne $pin['exe_sha256']) {
+        throw "warp-plus.exe SHA-256 mismatch. Expected $($pin['exe_sha256']), got $actualExeHash"
+    }
+    Copy-Item -LiteralPath $warpExe.FullName -Destination (Join-Path $distDir 'warp-plus.exe') -Force
+    Remove-Item -Recurse -Force $warpStage
+    Remove-Item -LiteralPath $warpZipPath -Force
+
+    $packageStage = Join-Path $distDir 'package-stage'
+    New-Item -ItemType Directory -Path $packageStage | Out-Null
+    Copy-Item -LiteralPath (Join-Path $distDir 'GitHubProxy.exe') -Destination $packageStage
+    Copy-Item -LiteralPath (Join-Path $distDir 'Watchdog.exe') -Destination $packageStage
+    Copy-Item -LiteralPath (Join-Path $distDir 'warp-plus.exe') -Destination $packageStage
+    Copy-Item -LiteralPath (Join-Path $root 'README.md') -Destination $packageStage
+    Copy-Item -LiteralPath (Join-Path $root 'LICENSE') -Destination $packageStage
+    Copy-Item -LiteralPath (Join-Path $root 'THIRD-PARTY-NOTICES.md') -Destination $packageStage
+    Copy-Item -LiteralPath (Join-Path $distDir 'dependencies') -Destination $packageStage -Recurse
+    Copy-Item -LiteralPath (Join-Path $distDir 'licenses') -Destination $packageStage -Recurse
+    Copy-Item -LiteralPath (Join-Path $root 'docs') -Destination $packageStage -Recurse
 
     $packageZip = Join-Path $distDir 'GitHub-Control-win-x64.zip'
-    $files = @(
-        (Join-Path $distDir 'GitHubProxy.exe'),
-        (Join-Path $distDir 'Watchdog.exe'),
-        (Join-Path $distDir 'warp-plus.exe'),
-        (Join-Path $root 'README.md')
-    )
-    Compress-Archive -Path $files -DestinationPath $packageZip -Force
+    Compress-Archive -Path (Join-Path $packageStage '*') -DestinationPath $packageZip -Force
+    Remove-Item -Recurse -Force $packageStage
+
+    $sums = @()
+    foreach ($name in @('GitHub-Control-win-x64.zip', 'GitHubProxy.exe', 'Watchdog.exe', 'warp-plus.exe')) {
+        $artifact = Join-Path $distDir $name
+        $sums += "$((Get-Sha256Lower $artifact))  $name"
+    }
+    $sums | Set-Content -LiteralPath (Join-Path $distDir 'SHA256SUMS.txt') -Encoding ASCII
     Write-Host "Package created: $packageZip"
+    Write-Host 'Checksums written to: dist\SHA256SUMS.txt'
 }
 
 Write-Host 'Done.'

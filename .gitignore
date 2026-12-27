@@ -9,14 +9,17 @@ obj/
 
 # 运行期产生的数据（不要提交到仓库）
 logs/
+runtime/
 cache/
 ref/
 downloads/
 warp-plus/
 warp-stage/
 proxy-backup.txt
+github-control.pac
 *.log
 *.log.old
+*.tmp
 
 # 个人/本地配置
 .vs/
