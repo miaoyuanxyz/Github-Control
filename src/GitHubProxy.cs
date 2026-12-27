@@ -9,26 +9,50 @@ namespace GitHubProxy
 {
     static class Program
     {
-        const int WarpStartupTimeoutMs = 20000;
+        const int WarpStartupTimeoutMs = 25000;
         const int HealthIntervalSec = 15;
         const int ProxyApplyRetrySec = 30;
         const int WarpFailureThreshold = 3;
         const int GitHubFailureThreshold = 6;
+        const int DshDefaultHttpPort = 31890;
+        const int DshDefaultSocksPort = 31891;
 
         static int Main(string[] args)
         {
-            AppPaths.EnsureDirectories();
-            AppLog.Initialize(AppPaths.ManagerLog, AppPaths.LogMaxBytes, AppPaths.LogMaxFiles, LogLevel.Info);
             bool restore = false;
             bool watchdogChild = false;
-            foreach (string arg in args)
+            bool dshProxy = false;
+            bool dshPersist = false;
+            int httpPort = DshDefaultHttpPort;
+            int socksPort = DshDefaultSocksPort;
+            int parentPid = 0;
+            for (int i = 0; i < args.Length; i++)
             {
+                string arg = args[i];
                 if (string.Equals(arg, "--restore", StringComparison.OrdinalIgnoreCase)) restore = true;
                 else if (string.Equals(arg, "--watchdog-child", StringComparison.OrdinalIgnoreCase)) watchdogChild = true;
+                else if (string.Equals(arg, "--dsh-proxy", StringComparison.OrdinalIgnoreCase)) dshProxy = true;
+                else if (string.Equals(arg, "--dsh-persist", StringComparison.OrdinalIgnoreCase)) dshPersist = true;
+                else if (string.Equals(arg, "--http-port", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                {
+                    if (!int.TryParse(args[++i], NumberStyles.None, CultureInfo.InvariantCulture, out httpPort)) httpPort = -1;
+                }
+                else if (string.Equals(arg, "--socks-port", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                {
+                    if (!int.TryParse(args[++i], NumberStyles.None, CultureInfo.InvariantCulture, out socksPort)) socksPort = -1;
+                }
+                else if (string.Equals(arg, "--parent-pid", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                {
+                    if (!int.TryParse(args[++i], NumberStyles.None, CultureInfo.InvariantCulture, out parentPid)) parentPid = 0;
+                }
             }
+            AppPaths.EnsureDirectories();
+            string logPath = dshProxy ? Path.Combine(AppPaths.LogsDir, "dsh-proxy.log") : AppPaths.ManagerLog;
+            AppLog.Initialize(logPath, AppPaths.LogMaxBytes, AppPaths.LogMaxFiles, LogLevel.Info);
             try
             {
                 if (restore) return RunRestore();
+                if (dshProxy) return RunDshProxy(httpPort, socksPort, parentPid, dshPersist).GetAwaiter().GetResult();
                 return RunManager(watchdogChild).GetAwaiter().GetResult();
             }
             catch (Exception ex)
@@ -106,6 +130,161 @@ namespace GitHubProxy
         {
             string pacUrl = "http://127.0.0.1:" + httpPort.ToString(CultureInfo.InvariantCulture) + GitHubHosts.PacPath;
             return new SystemProxyManager(new WinInetProxyRegistry(), pacUrl, AppPaths.BackupFile, httpPort);
+        }
+
+        static void StartStdinCloseWatcher(CancellationTokenSource stopCts)
+        {
+            Thread watcher = new Thread(delegate()
+            {
+                try
+                {
+                    Stream stdin = Console.OpenStandardInput();
+                    byte[] buffer = new byte[256];
+                    while (stdin.Read(buffer, 0, buffer.Length) > 0) { }
+                }
+                catch { }
+                try { stopCts.Cancel(); } catch { }
+            });
+            watcher.IsBackground = true;
+            watcher.Name = "dsh-stdin-watch";
+            watcher.Start();
+        }
+
+        static void StartParentProcessWatcher(CancellationTokenSource stopCts, int parentPid)
+        {
+            Thread watcher = new Thread(delegate()
+            {
+                try
+                {
+                    while (!stopCts.IsCancellationRequested)
+                    {
+                        try
+                        {
+                            using (Process parent = Process.GetProcessById(parentPid))
+                            {
+                                if (parent.HasExited) break;
+                            }
+                        }
+                        catch { break; }
+                        if (stopCts.Token.WaitHandle.WaitOne(1000)) return;
+                    }
+                }
+                catch { }
+                try { stopCts.Cancel(); } catch { }
+            });
+            watcher.IsBackground = true;
+            watcher.Name = "dsh-parent-watch";
+            watcher.Start();
+        }
+
+        static void WriteDshState(string path, bool ready, int httpPort, int socksPort)
+        {
+            try
+            {
+                string tmp = path + ".tmp";
+                File.WriteAllLines(tmp, new string[]
+                {
+                    "ready=" + (ready ? "1" : "0"),
+                    "pid=" + Process.GetCurrentProcess().Id.ToString(CultureInfo.InvariantCulture),
+                    "http_port=" + httpPort.ToString(CultureInfo.InvariantCulture),
+                    "socks_port=" + socksPort.ToString(CultureInfo.InvariantCulture),
+                    "updated=" + DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture)
+                });
+                if (File.Exists(path)) File.Delete(path);
+                File.Move(tmp, path);
+            }
+            catch (Exception ex) { AppLog.Warn("event=dsh_state_write_failed error=" + ex.Message); }
+        }
+
+        // DSH-scoped mode: serve the loopback proxy and manage WARP only. It never writes
+        // PAC/AutoConfigURL and never touches WinINET, so it is safe for DSH's process-level
+        // proxy policy to point here while all other applications stay untouched.
+        // --dsh-persist keeps the loopback helper warm across DSH restarts; a named stop
+        // event (Local\GitHubProxyDshStop) performs a graceful shutdown.
+        static async Task<int> RunDshProxy(int httpPort, int socksPort, int parentPid, bool persist)
+        {
+            if (httpPort < 1024 || httpPort > 65535 || socksPort < 1024 || socksPort > 65535 || httpPort == socksPort)
+            {
+                AppLog.Error("event=dsh_proxy result=fail reason=invalid_ports http_port=" + httpPort + " socks_port=" + socksPort);
+                return 2;
+            }
+            EventWaitHandle dshStopEvent = null;
+            RegisteredWaitHandle stopRegistration = null;
+            using (CancellationTokenSource stopCts = new CancellationTokenSource())
+            {
+                CancellationToken token = stopCts.Token;
+                CancellationTokenSource captured = stopCts;
+                try
+                {
+                    dshStopEvent = new EventWaitHandle(false, EventResetMode.ManualReset, AppPaths.DshStopEventName);
+                    dshStopEvent.Reset();
+                    stopRegistration = ThreadPool.RegisterWaitForSingleObject(dshStopEvent, delegate
+                    {
+                        try { captured.Cancel(); } catch { }
+                    }, null, Timeout.Infinite, true);
+                }
+                catch (Exception ex) { AppLog.Warn("event=dsh_stop_event_failed error=" + ex.Message); }
+                if (!persist)
+                {
+                    Console.CancelKeyPress += delegate(object sender, ConsoleCancelEventArgs e)
+                    {
+                        e.Cancel = true;
+                        try { captured.Cancel(); } catch { }
+                    };
+                    StartStdinCloseWatcher(stopCts);
+                    if (parentPid > 0) StartParentProcessWatcher(stopCts, parentPid);
+                }
+
+                string statePath = AppPaths.DshStateFile;
+                try { File.Delete(statePath); } catch { }
+                ProxyOptions options = new ProxyOptions();
+                options.HttpPort = httpPort;
+                options.SocksPort = socksPort;
+                ProxyServer proxy = new ProxyServer(options);
+                WarpManager warp = null;
+                bool proxyStarted = false;
+                try
+                {
+                    try
+                    {
+                        proxy.Start();
+                        proxyStarted = true;
+                    }
+                    catch (Exception ex)
+                    {
+                        AppLog.Error("event=dsh_proxy_bind result=fail port=" + httpPort + " error=" + ex.Message);
+                        return 1;
+                    }
+                    WriteDshState(statePath, false, proxy.Port, options.SocksPort);
+                    AppLog.Info("event=dsh_proxy_listen http_port=" + proxy.Port + " socks_port=" + options.SocksPort + " persist=" + (persist ? "1" : "0") + " parent_pid=" + parentPid);
+                    string installError;
+                    if (!WarpInstaller.EnsureInstalled(AppPaths.WarpExe, AppPaths.PinFile, out installError))
+                    {
+                        AppLog.Error("event=dsh_proxy result=fail reason=warp_binary error=" + installError);
+                        return 1;
+                    }
+                    warp = new WarpManager(AppPaths.BaseDir, AppPaths.RuntimeDir, AppPaths.CacheDir, AppPaths.WarpExe, options, WarpStartupTimeoutMs);
+                    int exitCode = 1;
+                    try { exitCode = await ManagerLoopAsync(proxy, warp, null, options, token, statePath); }
+                    catch (OperationCanceledException) { exitCode = 0; }
+                    catch (Exception ex)
+                    {
+                        AppLog.Error("event=dsh_proxy_loop_error error=" + ex);
+                        exitCode = 1;
+                    }
+                    return exitCode;
+                }
+                finally
+                {
+                    try { File.Delete(statePath); } catch { }
+                    try { if (File.Exists(statePath + ".tmp")) File.Delete(statePath + ".tmp"); } catch { }
+                    try { if (warp != null) warp.KillOwned(); } catch { }
+                    try { if (proxyStarted) proxy.Stop(); } catch { }
+                    try { if (stopRegistration != null) stopRegistration.Unregister(null); } catch { }
+                    try { if (dshStopEvent != null) dshStopEvent.Dispose(); } catch { }
+                    AppLog.Info("event=dsh_proxy_stopped");
+                }
+            }
         }
 
         static async Task<int> RunManager(bool watchdogChild)
@@ -237,7 +416,7 @@ namespace GitHubProxy
             }
         }
 
-        static async Task<int> ManagerLoopAsync(ProxyServer proxy, WarpManager warp, SystemProxyManager systemProxy, ProxyOptions options, CancellationToken token)
+        static async Task<int> ManagerLoopAsync(ProxyServer proxy, WarpManager warp, SystemProxyManager systemProxy, ProxyOptions options, CancellationToken token, string readyFlagPath = null)
         {
             RestartPolicy policy = new RestartPolicy(
                 TimeSpan.FromMinutes(10), 5, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(60), TimeSpan.FromMinutes(5));
@@ -259,13 +438,14 @@ namespace GitHubProxy
             Process self = Process.GetCurrentProcess();
             long previousCpuMs = (long)self.TotalProcessorTime.TotalMilliseconds;
             DateTime previousCpuAt = now;
-            AppLog.Info("event=manager_started http_port=" + proxy.Port + " socks_port=" + options.SocksPort);
+            bool readyFlagWritten = false;
+            AppLog.Info("event=manager_started mode=" + (systemProxy == null ? "dsh" : "system") + " http_port=" + proxy.Port + " socks_port=" + options.SocksPort);
 
             while (!token.IsCancellationRequested)
             {
                 now = DateTime.UtcNow;
 
-                if (now >= nextDetachCheck)
+                if (systemProxy != null && now >= nextDetachCheck)
                 {
                     systemProxy.PollDetached();
                     nextDetachCheck = now.AddSeconds(3);
@@ -320,7 +500,13 @@ namespace GitHubProxy
                     }
                 }
 
-                if (warpReady && !systemProxy.Applied && !systemProxy.Detached && DateTime.UtcNow >= nextProxyApply)
+                if (!string.IsNullOrEmpty(readyFlagPath) && warpReady != readyFlagWritten)
+                {
+                    WriteDshState(readyFlagPath, warpReady, proxy.Port, options.SocksPort);
+                    readyFlagWritten = warpReady;
+                }
+
+                if (systemProxy != null && warpReady && !systemProxy.Applied && !systemProxy.Detached && DateTime.UtcNow >= nextProxyApply)
                 {
                     ProxyApplyResult applyResult = systemProxy.Apply();
                     if (applyResult == ProxyApplyResult.Applied || applyResult == ProxyApplyResult.AlreadyManaged)
