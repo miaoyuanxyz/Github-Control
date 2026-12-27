@@ -8,6 +8,7 @@ namespace GitHubProxy
         public const string ManagerMutexName = "Local\\GitHubProxyManager";
         public const string WatchdogMutexName = "Local\\GitHubProxyWatchdog";
         public const string StopEventName = "Local\\GitHubProxyStop";
+        public const string DshStopEventName = "Local\\GitHubProxyDshStop";
         public const long LogMaxBytes = 5L * 1024 * 1024;
         public const int LogMaxFiles = 3;
 
@@ -23,6 +24,7 @@ namespace GitHubProxy
         public static string PinFile { get { return Path.Combine(baseDir, "dependencies", "warp-plus.txt"); } }
         public static string BackupFile { get { return Path.Combine(baseDir, "proxy-backup.txt"); } }
         public static string ManagerPidFile { get { return Path.Combine(RuntimeDir, "manager.pid"); } }
+        public static string DshStateFile { get { return Path.Combine(RuntimeDir, "dsh-state.flag"); } }
         public static string UserStoppedFlag { get { return Path.Combine(RuntimeDir, "user-stopped.flag"); } }
         public static string ManagerLog { get { return Path.Combine(LogsDir, "manager.log"); } }
         public static string WatchdogLog { get { return Path.Combine(LogsDir, "watchdog.log"); } }
