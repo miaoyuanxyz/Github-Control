@@ -170,6 +170,16 @@ $work = '.\tests\bin\live-test'
 
 `--watchdog-child` 是看门狗内部拉起主程序时使用的参数，普通用户不需要传。
 
+### DSH 本地代理模式（内部）
+
+供本地 DSH 工具箱的 `github-proxy` 技能调用，不面向普通用户：
+
+```powershell
+GitHubProxy.exe --dsh-proxy --dsh-persist --http-port 31890 --socks-port 31891
+```
+
+只启动回环 HTTP 代理和 WARP 管理，不写 PAC/WinINET，也不需要 `--restore`。启动后在 `runtime\dsh-state.flag` 写入端口、PID 和 WARP 就绪状态（`ready=0/1`）；`--dsh-persist` 让 helper 脱离控制台运行，收到名为 `Local\GitHubProxyDshStop` 的事件后优雅退出并清理自己启动的 `warp-plus.exe`。非持久模式会把已结束的标准输入或 `--parent-pid` 指定的父进程退出视为停止信号。
+
 ## 目录结构
 
 ```text
