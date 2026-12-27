@@ -2,137 +2,243 @@
 
 > 让 GitHub 在国内网络环境下也能稳定打开的 Windows 小工具。
 
-## 前情提要
+## 项目背景
 
-我是一个电脑小白，也是 GitHub 小白。这个程序全部由 DeepSeek 编写、整理和发布，我只写了这一段前情提要。
+GitHub-Control 由 [xiaoyi54](https://github.com/xiaoyi54) 创建。v1.0.0 收到的主要反馈是：打开 GitHub 较慢、偶尔加载失败、其他网页也会受影响，以及看门狗和系统代理恢复不够可靠。
 
-综合使用下来，目前有以下几个问题：
+当前 `main` 分支（待发布）针对这些问题重构了代理分流、系统代理管理、网络转发、健康检查和进程管理。程序仍然很小，不引入任何运行时第三方库；只有隧道客户端 `warp-plus` 是独立下载并校验的第三方程序。
 
-1. 使用这个代理连接网页时速度较慢，偶尔会出现加载不出来的情况；一般重新连接一下网络就能恢复。
-2. 打开 GitHub 网站后，代理可能只对这个网站生效，再打开其他网页时可能会加载失败。
-3. 目前没有其他大的问题。
+原作者联系邮箱：<wuyue201028@qq.com>。发现问题欢迎提 Issue 或邮件反馈。
 
-我只是一个高中生，没学过电脑编程，也看不懂 DeepSeek 编写、整理的这段程序。条件有限，没有经济实力请更高级的 AI 来检查，所以没有让 DeepSeek 继续修改。如果有大佬看到这个小项目，有兴趣修改，我非常欢迎。我对 GitHub 也还没完全弄懂；如有想法，欢迎通过邮箱联系我：wuyue201028@qq.com。
+## 它现在怎么工作
 
----
-
-## 简介
-
-**GitHub-Control** 是一个面向 Windows 的小型网络助手，专门用来让 `github.com` 等 GitHub 相关网站在国内网络环境下也能打开。它的做法是：
-
-- 在本机后台运行一个**只代理 GitHub 相关域名**的本地代理（默认 `127.0.0.1:18086`）；
-- 通过免费、开源的 **Cloudflare WARP** 客户端 [`warp-plus`](https://github.com/bepass-org/warp-plus) 建立到 Cloudflare 网络的隧道；
-- 只有访问 GitHub 系域名时才走这条隧道，**其他网站仍然直连**，不影响你正常上网；
-- 附带一个**看门狗（Watchdog）**程序：万一代理进程意外退出或卡住，它会自动把代理重新拉起来，不用你手动重开。
-
-整个项目只有两个自己写的 C# 源文件（`src/GitHubProxy.cs`、`src/Watchdog.cs`），不依赖任何第三方库，用 Windows 自带的 .NET Framework 编译器就能构建。
-
-## 功能特性
-
-- ✅ **只代理 GitHub**：`github.com`、`githubusercontent.com`、`githubassets.com`、`github.io`、`github.dev`、`github.blog`、`githubapp.com`、`githubcopilot.com`、`githubstatus.com`、`ghcr.io`、`git.io` 共 11 个域名后缀走代理，其余全部直连。
-- ✅ **自动配置系统代理**：启动后自动设置当前用户的 Windows 系统代理，并在程序运行期间持续检查，被其他软件改掉会自动改回来。
-- ✅ **自动恢复**：代理每隔 12 秒自检一次，连续 3 次失败会自动切换到下一个 WARP 接入点重启隧道。
-- ✅ **看门狗兜底**：看门狗每几秒检查一次代理是否还活着，挂了会自动重启。
-- ✅ **一键还原**：`GitHubProxy.exe --restore` 可恢复成启动前的代理设置。
-- ✅ **单文件、零依赖**：不需要安装 .NET 运行时（Windows 10/11 自带 .NET Framework 4.x），不需要管理员权限。
-
-## 目录结构
-
-```
-GitHub-Control/
-├─ src/
-│  ├─ GitHubProxy.cs      主程序：本地代理 + 自动设置系统代理 + 健康检查
-│  └─ Watchdog.cs         看门狗：监控并自动重启主程序
-├─ scripts/
-│  └─ build.ps1           一键编译脚本（Windows PowerShell）
-├─ .github/workflows/
-│  └─ build.yml           GitHub Actions：推代码后自动编译并发布 Release
-├─ LICENSE                开源许可证（MIT）
-├─ .gitignore             不提交编译产物和日志
-└─ README.md              本文件
+```text
+浏览器
+  │  读取系统 PAC（http://127.0.0.1:18086/github-control.pac）
+  │
+  ├─ github.com 等 11 个域名后缀 ──▶ 127.0.0.1:18086（GitHubProxy.exe）
+  │                                      │
+  │                                      └─ SOCKS5 127.0.0.1:8086（warp-plus.exe）──▶ WARP ──▶ GitHub
+  │
+  └─ 其他网站 ──▶ DIRECT（不经过本地代理）
 ```
 
-> `warp-plus.exe` 是第三方程序，**不放在本仓库里**，构建脚本会自动从它的官方 GitHub Release 下载。
+- 系统代理只改当前用户的 `AutoConfigURL`（必要时临时关闭 `AutoDetect`），指向 `http://127.0.0.1:18086/github-control.pac`，由本地 HTTP 代理提供 PAC 文本。Chromium 内核的 Chrome/Edge 不允许从 `file://` 加载 PAC，因此不能写成本地文件 URL。即使隧道未就绪，这个本地地址也会先启动并能返回 PAC。
+- GitHub 相关域名返回 `PROXY 127.0.0.1:18086; DIRECT`（先走本地代理，本地代理不可用时浏览器会回退直连）；其他域名一律 `DIRECT`。
+- 本地代理仍兼容没有启用 PAC 的程序，可以手动设置 HTTP 代理 `127.0.0.1:18086`。
+- 只监听回环地址，不向局域网开放，也不需要管理员权限。
+
+## 主要改进
+
+### 1. PAC 分流与系统代理恢复
+
+- 启动前备份 `ProxyEnable`、`ProxyServer`、`ProxyOverride`、`AutoConfigURL`、`AutoDetect`；v1.0.0 留下的备份也能读取。
+- 本版本只写 `AutoConfigURL`；若“自动检测设置”（`AutoDetect=1`）开启，会在使用 PAC 期间临时关闭它，避免 Chromium 先走 WPAD 而绕过自定义 PAC。退出时只撤销本程序写入的 PAC、按备份恢复自动检测，不整段清空用户的代理设置或静态代理字段。
+- 如果检测到用户已有 PAC，或已启用手动代理（`ProxyEnable=1` 且 `ProxyServer` 非空），**不会覆盖**，而是在控制台和日志中提示。关闭已有代理后再启动即可。
+- 运行期间定期检查代理字段；发现用户在 Windows 设置里改了网络代理，会立即释放本程序的 PAC 并退出托管，退出时也不再改回。
+- 备份文件丢失时不会清空用户代理字段：只移除本程序的 `AutoConfigURL`；由于原始 `AutoDetect` 值已不可知，临时关闭的自动检测会保持关闭，需要时请在 Windows 设置里手动重新开启。备份文件损坏时拒绝新的改动（若当前 PAC 已是本程序写入的，退出时仍只撤销自己的 PAC）。
+- `GitHubProxy.exe --restore` 会通知正在运行的主程序退出，等它释放后再恢复；同时阻止看门狗把主程序重新拉起。旧版 v1.0.0 主程序不响应停止通知，请先手动关闭旧版再执行。
+- 如果升级前 v1.0.0 异常退出并把静态代理留在 `127.0.0.1:18086`，启动时会根据旧备份修复一次。
+
+### 2. 异步转发与资源控制
+
+- 用 `async/await` 和异步 Socket/NetworkStream 重写 HTTP 代理转发，不再为每条连接额外创建一个线程。
+- 最多同时建立 256 条上游连接；超出时返回 `503`。本机健康检查不受此上限影响。
+- 使用可复用缓冲区池（16 KB）；缓冲区归还时清零，池有容量上限。
+- 空闲 120 秒的连接自动回收；单向结束后保留 10 秒半关闭宽限，再强制关闭。
+- 请求头读取超时 10 秒，单次客户端读写超时 10 秒。
+
+### 3. 超时、重试与阶段耗时
+
+- WARP 路由：连接总预算 12 秒，最多尝试 3 次，指数退避 250 ms / 500 ms；单次尝试不超过 5 秒，受总预算约束。
+- 直连路由：总预算 8 秒，按解析出的地址逐个尝试。
+- 临时性网络错误和 SOCKS5 握手失败才重试；取消、进程退出会立即中止等待。
+- 连接日志记录路由、目标主机/端口、DNS、TCP、SOCKS5 耗时、总耗时和尝试次数；失败日志带阶段、分类和耗时。
+- 超时返回 `504`，其他上游失败返回 `502`，不再让浏览器干等几十秒。
+
+### 4. 分层健康检查与常驻看门狗
+
+- **主程序进程**：看门狗通过 PID、可执行文件路径和启动时间验证主程序身份。
+- **本地代理**：看门狗通过仅在本机回环使用的健康请求 `GET http://github-control.invalid/__health` 检查 HTTP 代理是否能正常处理请求。
+- **WARP 隧道**：主程序每 15 秒经 SOCKS5 探测 `one.one.one.one:443`。
+- **GitHub 可达性**：WARP 探测通过后，再经 WARP 做 `github.com:443` 的 TLS 握手并发送 `HEAD /`，校验证书和 HTTP 状态码。
+- 连续 3 次 WARP 探测失败才会重启隧道；WARP 正常但 GitHub 连续失败 6 次才换接入点。WARP 进程退出会更快触发重启。
+- 重启受限：10 分钟内最多 5 次，秒级起步的指数冷却（最高 60 秒），超限后暂停 5 分钟，避免无限重启和日志刷屏。
+- `Watchdog.exe` 现在是常驻循环：正常情况下每 2 秒检查，不再“健康一次就退出”。
+- 看门狗只杀通过身份校验的主程序；管理器只杀自己启动并记录过身份的 `warp-plus.exe`。不再按进程名或端口占用情况杀进程。
+- 用 `--restore` 或在主程序窗口按 `Ctrl+C` 属于主动停止：会写入停止标记，看门狗随之退出。主程序崩溃（或看门狗检测到本机代理无响应）才会触发自动重启。
+
+### 5. 第三方依赖与发布完整性
+
+- `warp-plus` 固定为 v1.2.6，不再使用 `releases/latest`。版本、下载地址和两个 SHA-256 写在 [`dependencies/warp-plus.txt`](dependencies/warp-plus.txt)。
+- 归档 SHA-256 来自官方 Release 资产摘要，`warp-plus.exe` 的 SHA-256 从校验通过的归档中算出。下载后先校验压缩包，再校验解压出的可执行文件；任何一步不匹配都不执行。
+- 发布包包含 `THIRD-PARTY-NOTICES.md` 与 `licenses/warp-plus-LICENSE`。
+- `build.ps1 -Package` 生成 `GitHub-Control-win-x64.zip` 和 `dist/SHA256SUMS.txt`；可用 `Get-FileHash -Algorithm SHA256` 核对下载的包。
+- 回滚第三方版本时，修改 pin 文件中的版本、URL 和两个 SHA-256 后重新执行 `-Package` 并实测；不要改回 `latest`。
+
+### 6. 日志
+
+- 管理器和看门狗分别写 `logs/manager.log`、`logs/watchdog.log`，单文件 5 MB，保留 3 个轮转文件。
+- 关键事件结构化记录，例如 `proxy_apply`、`proxy_restore`、`connect_ok`、`connect_attempt_failed`、`health_warp`、`health_github`、`stats`。
+- 每分钟输出一次汇总：活跃/总连接数、成功/失败数、成功率、拒绝数、WARP/直连成功数、流量字节数、健康状态、重启次数、工作集内存、CPU 累计及增量占比、失败分类。
+- 日志会对 URL 查询串、URL 中的用户名密码、`token/password/authorization/key=` 以及 Bearer 凭据做脱敏。仍建议分享日志前自己检查一遍。
+
+## 本次未包含
+
+- 系统托盘图形界面、实时延迟看板、一键诊断/导出按钮。本轮聚焦核心稳定性，界面留到后续单独做；现在可通过控制台、`logs\manager.log` 和 `--restore` 管理。
+- 不支持局域网共享代理、HTTPS 中间人解密、游戏客户端/UDP 代理。
+- 依赖 `warp-plus` v1.2.6 的 SOCKS5 实现，只固定并验证了这个版本；没有做跨版本自动升级测试。
 
 ## 使用方法
 
-### 方式一：直接下载编译好的程序（推荐给普通用户）
+### 直接使用发布包（推荐）
 
-1. 打开本仓库右侧的 **Releases（发行版）** 页面。
-2. 下载最新的 `GitHub-Control-win-x64.zip`，解压到一个**不含中文和空格**的目录，例如 `D:\GitHubProxy`。
-3. 双击 `GitHubProxy.exe`。窗口出现后不要关，保持它在后台运行即可。
-4. 之后正常用浏览器打开 <https://github.com> 就行。
+1. 打开仓库右侧的 **Releases**，下载 `GitHub-Control-win-x64.zip`（如果发布页同时附带 `SHA256SUMS.txt`，可一并下载核对哈希）。
+2. 解压到一个不含中文和空格的目录，例如 `D:\GitHubProxy`。目录中应包含 `GitHubProxy.exe`、`Watchdog.exe`、`warp-plus.exe`、`dependencies\`、`licenses\` 和 `README.md`。
+3. 如果 Windows 里已经启用了手动代理或第三方 PAC，先在 **设置 → 网络和 Internet → 代理** 中关闭，再启动本程序。
+4. 双击 `GitHubProxy.exe`，窗口出现后不要关。看到日志写入 `logs\manager.log` 且 `event=proxy_apply result=ok` 后，用浏览器打开 <https://github.com>。
+5. 需要常驻兜底时再双击 `Watchdog.exe`；它会常驻并在主程序异常时重启主程序。
 
-> 第一次启动时，程序会自动下载 `warp-plus.exe`（约 20 MB）并注册一个免费的 WARP 设备，需要等待十几秒到一分钟。请保持网络畅通。
+> 发布包已经内置校验通过的 `warp-plus.exe`。如果从源码编译且没有带 `-Package`，首次启动会从固定的官方地址下载 v1.2.6 并校验哈希，网络慢时需要等待。
 
-### 方式二：自己从源码编译
+### 停止与恢复
 
-需要 Windows 10/11 和 PowerShell 5.1 及以上版本（系统自带）：
+首选：
 
 ```powershell
-# 在仓库根目录执行
-powershell -ExecutionPolicy Bypass -File scripts\build.ps1
+.\GitHubProxy.exe --restore
 ```
 
-编译完成后，产物在 `dist\` 目录下：`GitHubProxy.exe` 和 `Watchdog.exe`。
+它会尝试停止正在运行的主程序（最多等 10 秒），然后撤销本程序写入的 PAC 并恢复临时关闭的自动检测；如果主程序没有响应，会明确报错而不会在后台继续改回代理。看门狗看到停止标记后会退出。
+
+也可以在主程序窗口按 `Ctrl+C`：主程序会恢复 PAC 并退出，看门狗随之退出。直接在任务管理器结束主程序会被当作异常退出，看门狗会尝试重启它；此时先结束看门狗或运行 `--restore`。
+
+### 自己从源码编译
+
+需要 Windows 10/11、系统自带的 .NET Framework 4.x 编译器（`csc.exe`）和 PowerShell 5.1 及以上。不需要 Visual Studio 或 .NET SDK。
+
+```powershell
+# 只编译两个程序
+powershell -ExecutionPolicy Bypass -File scripts\build.ps1
+
+# 下载固定版本 warp-plus、校验并打发布包
+powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -Package
+
+# 已有校验过的压缩包时可离线打包（仍会核对 SHA-256）
+powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -Package -WarpArchive D:\downloads\warp-plus_windows-amd64.zip
+```
+
+输出在 `dist\`：
+
+- `GitHubProxy.exe`：主程序（本地 HTTP 代理 + PAC/系统代理 + WARP 管理）
+- `Watchdog.exe`：常驻看门狗
+- `GitHub-Control-win-x64.zip`：发布包（仅 `-Package`）
+- `SHA256SUMS.txt`：发布包和各可执行文件的 SHA-256（仅 `-Package`）
+
+### 自测
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\test.ps1
+```
+
+自测不修改系统代理、不写用户注册表代理项，使用临时回环端口和假上游/假 SOCKS 服务测试：
+
+- 域名路由与 PAC 文本；装有 Node.js 时还会实际执行 PAC 的 `FindProxyForURL`
+- 备份序列化、损坏/丢失处理、原有 PAC 和手动代理冲突、用户修改检测、崩溃恢复、v1.0.0 残留修复
+- 重启策略、日志轮转与脱敏、进程身份校验
+- HTTP 正向代理、`CONNECT` 转发、SOCKS5 路由、并发上限、健康探针、失败返回码
+- 打包后的 `warp-plus.exe` 哈希校验
+
+可选的真实隧道测试（会启动 `warp-plus` 到测试 SOCKS 端口，不修改系统代理）：
+
+```powershell
+$work = '.\tests\bin\live-test'
+.\tests\bin\SelfTest.exe --live-warp .\dist\warp-plus.exe .\dist\dependencies\warp-plus.txt $work 18096
+```
+
+脚本会逐项打印 `PASS/FAIL` 和 `SUMMARY`。
+
+本次本地验证的项目、参考实现和未覆盖项记录在 [`docs/VERIFICATION.md`](docs/VERIFICATION.md)。
 
 ### 命令行参数
 
 | 命令 | 作用 |
 | --- | --- |
-| `GitHubProxy.exe` | 启动主程序（默认行为） |
-| `GitHubProxy.exe --restore` | 关闭代理并恢复启动前的系统代理设置 |
-| `Watchdog.exe` | 启动看门狗（它会自动拉起主程序） |
+| `GitHubProxy.exe` | 启动主程序（默认） |
+| `GitHubProxy.exe --restore` | 停止正在运行的主程序并恢复本程序写入的 PAC |
+| `Watchdog.exe` | 常驻监控主程序；异常时按冷却和次数上限重启 |
 
-## 工作原理
+`--watchdog-child` 是看门狗内部拉起主程序时使用的参数，普通用户不需要传。
 
+## 目录结构
+
+```text
+GitHub-Control/
+├─ src/
+│  ├─ GitHubProxy.cs      主循环：启动顺序、PAC 应用、健康检查、退出恢复
+│  ├─ ProxyCore.cs        HTTP 代理、异步转发、SOCKS5、直连、健康探针
+│  ├─ SystemProxy.cs      PAC 备份/应用/恢复、注册表和防冲突逻辑
+│  ├─ WarpRuntime.cs      warp-plus 固定版本校验、进程身份与启动管理
+│  ├─ AppLog.cs           轮转日志、分级与脱敏
+│  ├─ AppPaths.cs         安装目录与运行期路径
+│  └─ Watchdog.cs         常驻看门狗
+├─ tests/
+│  └─ SelfTest.cs         自测与可选的真实隧道测试
+├─ docs/
+│  └─ VERIFICATION.md     本地验证记录、设计参考与未覆盖项
+├─ scripts/
+│  ├─ build.ps1           编译、固定依赖下载校验、打包与校验文件
+│  └─ test.ps1            编译并运行自测
+├─ dependencies/
+│  └─ warp-plus.txt       第三方依赖版本、URL、SHA-256 锁定
+├─ licenses/
+│  └─ warp-plus-LICENSE   warp-plus 的 MIT 许可证
+├─ .github/workflows/build.yml
+├─ THIRD-PARTY-NOTICES.md
+├─ LICENSE
+├─ .gitignore
+└─ README.md
 ```
-浏览器 ──▶ 系统代理 127.0.0.1:18086（GitHubProxy.exe）
-                │
-                ├─ 目标是 GitHub 系域名 ──▶ 本地 SOCKS5 127.0.0.1:8086（warp-plus.exe）
-                │                                   │
-                │                                   └─▶ Cloudflare WARP 隧道 ──▶ GitHub
-                │
-                └─ 目标是其他网站 ──▶ 直接连接
-```
 
-1. **`GitHubProxy.exe`** 在 `127.0.0.1:18086` 上开一个 HTTP 代理，同时把当前用户的 Windows 系统代理（注册表 `HKCU\...\Internet Settings`）设为它。设置前会把原来的值备份到 `proxy-backup.txt`。
-2. 收到请求后，它检查目标域名是否在 GitHub 白名单里：
-   - 是 → 通过本地的 `warp-plus.exe` SOCKS5 端口（`127.0.0.1:8086`）转发；
-   - 否 → 直接连目标服务器。
-3. **`warp-plus.exe`** 是开源项目 [bepass-org/warp-plus](https://github.com/bepass-org/warp-plus) 的官方 Windows 程序，负责用 Cloudflare WARP 协议建立隧道。它会在本机自动选择可用的 WARP 接入点。
-4. **`Watchdog.exe`** 独立运行，负责在 `GitHubProxy.exe` 或 `warp-plus.exe` 异常时把它们重启，保证长时间挂机不掉线。
+## 运行期文件
 
-### 常见问题
+| 路径 | 说明 |
+| --- | --- |
+| `logs\manager.log` | 主程序结构化日志（自动轮转） |
+| `logs\watchdog.log` | 看门狗日志（自动轮转） |
+| `proxy-backup.txt` | 启动前的代理配置备份（v2 格式，兼容 v1）；恢复后删除 |
+| `runtime\manager.pid`、`runtime\warp.pid` | 带路径和启动时间的进程身份记录 |
+| `runtime\user-stopped.flag` | 主动停止标记；看门狗据此避免自动重启 |
+| `cache\primary\wgcf-identity.json` | `warp-plus` 的免费 WARP 设备身份缓存（由它自己生成） |
 
-**Q：为什么打开别的网页会加载失败？**
-A：正常情况下不会，因为非 GitHub 的网站是直连的。如果遇到，先试试重连网络或重启程序；如果问题还在，欢迎反馈。
+## 常见问题
 
-**Q：安全吗？**
-A：本程序只修改当前用户的系统代理设置，不安装任何驱动或证书，也不需要管理员权限。所有代码都在 `src/` 里，只有几百行，可以自行审阅。`warp-plus.exe` 是第三方开源软件，请只从官方地址下载（构建脚本和程序内置的自动下载都指向官方 Release）。
+**Q：启动后提示“已有 PAC / 手动代理”，没有生效？**
+
+这是有意的保护。先在 Windows 代理设置里关闭已有手动代理或自动配置脚本，再重新启动本程序。如果关闭后程序还在运行，它会在 30 秒内自动重试应用 PAC。
+
+**Q：以前打开别的网页会卡，现在还会吗？**
+
+普通域名在 PAC 里直接返回 `DIRECT`，不经本地代理；即使本地代理退出或卡住，也只会影响 GitHub 系域名（且浏览器会回退直连）。同时本版本不再每分钟重写系统代理，也不会覆盖你后来手动改的设置。
+
+**Q：为什么“安全吗”里还留着第三方程序？**
+
+`warp-plus.exe` 是可选的隧道组件，不是本项目源码。现在版本与哈希都被锁定，下载/替换前后都会校验；发布包和第三方许可证一起分发。请只使用官方 Release 或本项目发布包，不要用来源不明的同名程序。
 
 **Q：怎么彻底关闭？**
-A：在任务管理器里结束 `Watchdog.exe` 和 `GitHubProxy.exe`（以及 `warp-plus.exe`），或者先运行 `GitHubProxy.exe --restore` 再结束进程。程序退出时会尽量把系统代理恢复原样。
 
-**Q：会不会影响游戏、下载或其他软件？**
-A：不会。只有上面列出的 GitHub 相关域名走代理，其他流量都是直连，系统代理也不会影响游戏客户端。
+先运行 `GitHubProxy.exe --restore`，再确认 `Watchdog.exe`、`GitHubProxy.exe`、`warp-plus.exe` 都已退出。正常情况下恢复命令会通知前两个进程退出并清理本程序自己启动的 `warp-plus.exe`。
 
-**Q：我用的是 Windows 7 可以吗？**
-A：理论上可以（只要有 .NET Framework 4.x），但没有测试过，建议使用 Windows 10 或 11。
+**Q：我在用 Windows 7 / 旧版 .NET 可以吗？**
 
-## 参与贡献
+当前代码按 Windows 10/11 + .NET Framework 4.x 构建和测试，Windows 7 没有实测。看门狗的停止事件、异步 TLS 等依赖较新的 .NET Framework 行为；如果系统太旧，建议升级或自行验证后再用。
 
-- 发现 Bug 或有改进想法：直接在本仓库提 **Issue**。
-- 想改代码：Fork 本仓库，修改后提 **Pull Request**。
-- 也可以直接发邮件：<wuyue201028@qq.com>。
+**Q：`--restore` 说主程序没退出？**
 
-这个项目很小，但很欢迎任何形式的帮助：哪怕只是帮忙测试一下、提个建议、改一下文案。
+可能是旧版 v1.0.0 主程序还在运行（它不响应停止事件），或者主程序正在执行无法中断的依赖下载。先关闭旧版或等下载结束后重试；恢复命令在拿不到锁时不会继续改系统代理。
 
-## 致谢
-
-- [`warp-plus`](https://github.com/bepass-org/warp-plus)（MIT）：本项目使用的 WARP 隧道客户端。
-- 所有愿意花时间看一眼这个小项目的人。
-
-## 许可证
+## 许可证与第三方声明
 
 本项目以 [MIT License](LICENSE) 开源。
+
+`warp-plus` v1.2.6 是独立第三方程序，采用 MIT 许可证，详见 [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md) 和 [`licenses/warp-plus-LICENSE`](licenses/warp-plus-LICENSE)。

@@ -1,200 +1,178 @@
 using System;
 using System.Diagnostics;
 using System.IO;
-using System.Net;
-using System.Net.Sockets;
-using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
+using GitHubProxy;
 
 namespace GitHubProxyWatchdog
 {
-    class Program
+    static class Program
     {
-        static readonly string BaseDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar);
-        static readonly string ManagerExe = Path.Combine(BaseDir, "GitHubProxy.exe");
-        static readonly string LogFile = Path.Combine(BaseDir, @"logs\watchdog.log");
-        const int HttpPort = 18086;
+        const int HealthIntervalMs = 2000;
+        const int FailureThreshold = 3;
+        const int ProbeTimeoutMs = 3000;
+        const int StartupGraceMs = 5000;
+        const int LoopPollMs = 250;
 
-        static void Log(string msg)
+        static int Main(string[] args)
         {
+            AppPaths.EnsureDirectories();
+            AppLog.Initialize(AppPaths.WatchdogLog, AppPaths.LogMaxBytes, AppPaths.LogMaxFiles, LogLevel.Info);
+            bool createdNew;
+            Mutex mutex = new Mutex(true, AppPaths.WatchdogMutexName, out createdNew);
+            if (!createdNew) return 0;
             try
             {
-                Directory.CreateDirectory(Path.GetDirectoryName(LogFile));
-                if (File.Exists(LogFile) && new FileInfo(LogFile).Length > 3 * 1024 * 1024)
-                {
-                    try { File.Move(LogFile, LogFile + ".old"); } catch { }
-                }
-                File.AppendAllText(LogFile, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " " + msg + "\r\n");
-            }
-            catch { }
-        }
+                // Launching the watchdog by hand re-enables management after --restore.
+                // The manager it launches automatically uses --watchdog-child.
+                try { File.Delete(AppPaths.UserStoppedFlag); } catch { }
 
-        // Returns: 0 = proxy answered 200 (healthy), 1 = refused (not running), 2 = accepted but no/invalid response (zombie)
-        static int CheckProxy(int timeoutMs)
-        {
-            TcpClient c = new TcpClient();
-            try
-            {
-                IAsyncResult ar = c.BeginConnect("127.0.0.1", HttpPort, null, null);
-                if (!ar.AsyncWaitHandle.WaitOne(1500))
+                EventWaitHandle stopEvent = new EventWaitHandle(false, EventResetMode.ManualReset, AppPaths.StopEventName);
+                stopEvent.Reset();
+                CancellationTokenSource cts = new CancellationTokenSource();
+                CancellationTokenSource captured = cts;
+                RegisteredWaitHandle registration = ThreadPool.RegisterWaitForSingleObject(stopEvent, delegate
                 {
-                    return 2;
-                }
-                c.EndConnect(ar);
-            }
-            catch
-            {
-                try { c.Close(); } catch { }
-                return 1;
-            }
-            try
-            {
-                c.NoDelay = true;
-                NetworkStream ns = c.GetStream();
-                ns.ReadTimeout = timeoutMs;
-                ns.WriteTimeout = timeoutMs;
-                byte[] req = Encoding.ASCII.GetBytes("GET http://www.baidu.com/ HTTP/1.1\r\nHost: www.baidu.com\r\nConnection: close\r\n\r\n");
-                ns.Write(req, 0, req.Length);
-                byte[] buf = new byte[64];
-                int got = 0;
-                DateTime deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
-                while (got < 12 && DateTime.UtcNow < deadline)
+                    try { captured.Cancel(); } catch { }
+                }, null, Timeout.Infinite, true);
+                try
                 {
-                    int r = ns.Read(buf, got, buf.Length - got);
-                    if (r <= 0) break;
-                    got += r;
+                    RunAsync(cts.Token).GetAwaiter().GetResult();
                 }
-                string s = Encoding.ASCII.GetString(buf, 0, got);
-                if (s.StartsWith("HTTP/1.1 200") || s.StartsWith("HTTP/1.0 200")) return 0;
-                return 2;
+                catch (OperationCanceledException) { }
+                finally
+                {
+                    try { registration.Unregister(null); } catch { }
+                    try { stopEvent.Dispose(); } catch { }
+                    try { cts.Dispose(); } catch { }
+                }
             }
-            catch
+            catch (Exception ex)
             {
-                return 2;
+                AppLog.Error("event=watchdog_fatal error=" + ex);
             }
             finally
             {
-                try { c.Close(); } catch { }
-            }
-        }
-
-        static string RunNetstat()
-        {
-            try
-            {
-                ProcessStartInfo psi = new ProcessStartInfo("netstat.exe", "-ano -p tcp");
-                psi.UseShellExecute = false;
-                psi.CreateNoWindow = true;
-                psi.RedirectStandardOutput = true;
-                using (Process p = Process.Start(psi))
-                {
-                    string outp = p.StandardOutput.ReadToEnd();
-                    p.WaitForExit(5000);
-                    return outp;
-                }
-            }
-            catch { return ""; }
-        }
-
-        static int FindListenerPid()
-        {
-            string outp = RunNetstat();
-            foreach (string raw in outp.Split('\n'))
-            {
-                string line = raw.Trim();
-                if (!line.StartsWith("TCP")) continue;
-                if (!line.Contains("127.0.0.1:" + HttpPort) && !line.Contains("0.0.0.0:" + HttpPort)) continue;
-                if (!line.Contains("LISTENING")) continue;
-                string[] parts = line.Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
-                if (parts.Length >= 5)
-                {
-                    int pid;
-                    if (int.TryParse(parts[parts.Length - 1], out pid) && pid > 0 && pid != Process.GetCurrentProcess().Id) return pid;
-                }
+                try { mutex.ReleaseMutex(); } catch { }
+                try { mutex.Dispose(); } catch { }
             }
             return 0;
         }
 
-        static void KillPid(int pid)
+        static async Task RunAsync(CancellationToken token)
         {
-            try
-            {
-                ProcessStartInfo psi = new ProcessStartInfo("taskkill.exe", "/F /T /PID " + pid);
-                psi.UseShellExecute = false;
-                psi.CreateNoWindow = true;
-                using (Process p = Process.Start(psi)) { p.WaitForExit(5000); }
-            }
-            catch { }
-        }
+            RestartPolicy policy = new RestartPolicy(
+                TimeSpan.FromMinutes(10), 5, TimeSpan.FromSeconds(3), TimeSpan.FromSeconds(60), TimeSpan.FromMinutes(5));
+            int proxyFailures = 0;
+            DateTime nextCheck = DateTime.MinValue;
+            AppLog.Info("event=watchdog_started manager=" + AppPaths.ManagerExe);
+            ProxyOptions options = new ProxyOptions();
 
-        static void KillStrayWarp()
-        {
-            try
+            while (!token.IsCancellationRequested)
             {
-                foreach (Process p in Process.GetProcessesByName("warp-plus"))
+                if (File.Exists(AppPaths.UserStoppedFlag))
                 {
-                    try { p.Kill(); } catch { }
+                    AppLog.Info("event=watchdog_exit reason=user_stopped");
+                    return;
                 }
+                DateTime now = DateTime.UtcNow;
+                if (now < nextCheck)
+                {
+                    await Task.Delay(LoopPollMs, token);
+                    continue;
+                }
+
+                ProcessIdentityRecord managerRecord = ProcessIdentity.Read(AppPaths.ManagerPidFile);
+                Process managerProcess;
+                bool managerAlive = ProcessIdentity.Matches(managerRecord, AppPaths.ManagerExe, out managerProcess);
+                if (managerProcess != null) { try { managerProcess.Dispose(); } catch { } }
+
+                bool proxyHealthy;
+                try { proxyHealthy = await LocalProxyProbe.CheckAsync(options.HttpPort, ProbeTimeoutMs, token); }
+                catch (OperationCanceledException) { return; }
+
+                if (proxyHealthy)
+                {
+                    if (proxyFailures > 0) AppLog.Info("event=watchdog_proxy result=ok recovered=true");
+                    proxyFailures = 0;
+                    nextCheck = DateTime.UtcNow.AddMilliseconds(HealthIntervalMs);
+                    continue;
+                }
+
+                if (File.Exists(AppPaths.UserStoppedFlag))
+                {
+                    AppLog.Info("event=watchdog_exit reason=user_stopped");
+                    return;
+                }
+
+                if (managerAlive)
+                {
+                    bool startupGrace = managerRecord != null
+                        && (now.Ticks - managerRecord.StartUtcTicks) < StartupGraceMs * TimeSpan.TicksPerMillisecond;
+                    if (startupGrace)
+                    {
+                        nextCheck = now.AddMilliseconds(HealthIntervalMs);
+                        continue;
+                    }
+                    proxyFailures++;
+                    AppLog.Warn("event=watchdog_proxy result=fail manager_pid=" + managerRecord.Pid + " failures=" + proxyFailures + "/" + FailureThreshold);
+                    if (proxyFailures >= FailureThreshold)
+                    {
+                        AppLog.Warn("event=watchdog_kill reason=local_proxy_unresponsive pid=" + managerRecord.Pid);
+                        bool killed = ProcessIdentity.KillVerified(managerRecord, AppPaths.ManagerExe, 3000);
+                        AppLog.Info("event=watchdog_kill result=" + (killed ? "ok" : "not_verified"));
+                        proxyFailures = 0;
+                        nextCheck = DateTime.UtcNow.AddMilliseconds(1000);
+                    }
+                    else
+                    {
+                        nextCheck = now.AddMilliseconds(HealthIntervalMs);
+                    }
+                    continue;
+                }
+
+                proxyFailures = 0;
+                int waitMs;
+                if (!policy.TryTake(now, out waitMs))
+                {
+                    int wait = Math.Max(1000, waitMs);
+                    AppLog.Warn("event=watchdog_restart deferred wait_ms=" + wait + " reason=cooldown_or_limit");
+                    nextCheck = now.AddMilliseconds(wait);
+                    continue;
+                }
+
+                bool started = StartManager();
+                if (!started)
+                {
+                    nextCheck = DateTime.UtcNow.AddMilliseconds(HealthIntervalMs);
+                    continue;
+                }
+                proxyFailures = 0;
+                nextCheck = DateTime.UtcNow.AddMilliseconds(StartupGraceMs);
             }
-            catch { }
         }
 
-        static void StartManager()
+        static bool StartManager()
         {
             try
             {
-                ProcessStartInfo psi = new ProcessStartInfo(ManagerExe);
-                psi.WorkingDirectory = BaseDir;
+                ProcessStartInfo psi = new ProcessStartInfo(AppPaths.ManagerExe);
+                psi.Arguments = "--watchdog-child";
+                psi.WorkingDirectory = AppPaths.BaseDir;
                 psi.UseShellExecute = false;
                 psi.WindowStyle = ProcessWindowStyle.Hidden;
                 psi.CreateNoWindow = true;
-                Process p = Process.Start(psi);
-                Log("Started manager pid=" + (p != null ? p.Id.ToString() : "?"));
+                Process process = Process.Start(psi);
+                int pid = process != null ? process.Id : 0;
+                if (process != null) { try { process.Dispose(); } catch { } }
+                AppLog.Info("event=watchdog_start_manager pid=" + pid);
+                return process != null;
             }
-            catch (Exception ex) { Log("StartManager error: " + ex.Message); }
-        }
-
-        static void Main(string[] args)
-        {
-            bool createdNew;
-            using (Mutex mutex = new Mutex(true, "Local\\GitHubProxyWatchdog", out createdNew))
+            catch (Exception ex)
             {
-                if (!createdNew) return;
-                int state = CheckProxy(6000);
-                if (state == 0) return; // healthy, stay quiet
-
-                if (state == 1)
-                {
-                    Log("Proxy not listening on 127.0.0.1:" + HttpPort + " -> starting manager");
-                    KillStrayWarp();
-                    StartManager();
-                }
-                else
-                {
-                    int pid = FindListenerPid();
-                    Log("Proxy accepted connection but did not answer (zombie). Listener pid=" + pid + " -> killing and restarting");
-                    if (pid > 0) KillPid(pid);
-                    try
-                    {
-                        foreach (Process p in Process.GetProcessesByName("GitHubProxy"))
-                        {
-                            if (p.Id != Process.GetCurrentProcess().Id) { try { p.Kill(); } catch { } }
-                        }
-                    }
-                    catch { }
-                    KillStrayWarp();
-                    Thread.Sleep(1000);
-                    StartManager();
-                }
-
-                // Wait briefly and report outcome
-                for (int i = 0; i < 30; i++)
-                {
-                    Thread.Sleep(1000);
-                    int s2 = CheckProxy(4000);
-                    if (s2 == 0) { Log("Proxy is healthy again"); return; }
-                }
-                Log("Proxy still not healthy after restart attempt (last state=" + CheckProxy(4000) + ")");
+                AppLog.Error("event=watchdog_start_manager result=fail error=" + ex.Message);
+                return false;
             }
         }
     }
